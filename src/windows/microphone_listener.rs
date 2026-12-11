@@ -30,7 +30,7 @@ use windows::{
   },
   core::Interface,
 };
-use windows_core::implement;
+use windows_core::{AgileReference, implement};
 
 pub struct AudioProcess {
   pub process_name: String,
@@ -63,8 +63,8 @@ struct SessionEvents {
   device_id: String,
   device_name: String,
   callback: Arc<ThreadsafeFunction<(bool, String, String, String)>>,
-  ctrl: IAudioSessionControl,
-  events_ref: Arc<Mutex<Option<IAudioSessionEvents>>>,
+  ctrl: AgileReference<IAudioSessionControl>,
+  events_ref: Arc<Mutex<Option<AgileReference<IAudioSessionEvents>>>>,
   is_running: Arc<AtomicBool>,
   active_sessions: Arc<AtomicUsize>,
   session_is_active: AtomicBool,
@@ -110,7 +110,12 @@ impl IAudioSessionEvents_Impl for SessionEvents_Impl {
     _disconnectreason: windows::Win32::Media::Audio::AudioSessionDisconnectReason,
   ) -> windows_core::Result<()> {
     if let Some(events) = self.events_ref.lock().unwrap().take() {
-      unsafe { self.ctrl.UnregisterAudioSessionNotification(&events)? };
+      unsafe {
+        self
+          .ctrl
+          .resolve()?
+          .UnregisterAudioSessionNotification(&events.resolve()?)?
+      };
     }
 
     // If this session was active, decrement the global counter
@@ -188,11 +193,15 @@ impl IAudioSessionEvents_Impl for SessionEvents_Impl {
 
 #[implement(IAudioSessionNotification)]
 struct SessionNotifier {
-  _mgr: IAudioSessionManager2, // keep mgr alive
+  _mgr: AgileReference<IAudioSessionManager2>,
   device_id: String,
   device_name: String,
-  ctrl: Mutex<Option<(IAudioSessionControl2, IAudioSessionEvents)>>, /* keep the ctrl2 and
-                                                                      * events alive */
+  ctrl: Mutex<
+    Option<(
+      AgileReference<IAudioSessionControl2>,
+      AgileReference<IAudioSessionEvents>,
+    )>,
+  >,
   callback: Arc<ThreadsafeFunction<(bool, String, String, String)>>,
   is_running: Arc<AtomicBool>,       // Shared is_running flag
   active_sessions: Arc<AtomicUsize>, // Global counter of active sessions
@@ -206,16 +215,16 @@ impl SessionNotifier {
     callback: Arc<ThreadsafeFunction<(bool, String, String, String)>>,
     is_running: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
-  ) -> Self {
-    Self {
-      _mgr: mgr.clone(),
+  ) -> windows_core::Result<Self> {
+    Ok(Self {
+      _mgr: AgileReference::new(mgr)?,
       device_id,
       device_name,
       ctrl: Default::default(),
       callback,
       is_running,
       active_sessions,
-    }
+    })
   }
 
   fn refresh_state(&self, ctrl: &IAudioSessionControl) -> windows_core::Result<()> {
@@ -255,17 +264,16 @@ impl SessionNotifier {
           device_id: self.device_id.clone(),
           device_name: self.device_name.clone(),
           events_ref: events_ref.clone(),
-          ctrl: ctrl.clone(),
+          ctrl: AgileReference::new(ctrl)?,
           is_running: self.is_running.clone(),
           active_sessions: self.active_sessions.clone(),
           session_is_active: AtomicBool::new(true),
         }
         .into();
         let mut events_mut_ref = events_ref.lock().unwrap();
-        *events_mut_ref = Some(events.clone());
+        *events_mut_ref = Some(AgileReference::new(&events)?);
         unsafe { ctrl.RegisterAudioSessionNotification(&events)? };
-        // keep the ctrl2 alive so that the notification can be called
-        *optional_ctrl = Some((ctrl2, events));
+        *optional_ctrl = Some((AgileReference::new(&ctrl2)?, AgileReference::new(&events)?));
 
         should_notify = true;
       }
@@ -334,7 +342,7 @@ pub fn register_audio_device_status_callback(
         callback.clone(),
         is_running.clone(),
         active_sessions.clone(),
-      );
+      )?;
 
       // Enumerate existing sessions to update counters and state immediately
       let list: IAudioSessionEnumerator = mgr.GetSessionEnumerator()?;
